@@ -13,6 +13,7 @@ import {
 	getServicePrincipalResourceRoot,
 	getToDoCredentialType,
 	microsoftApiRequest,
+	microsoftApiRequestAllItems,
 	resolveScopeRoot,
 } from '../GenericFunctions';
 import { MicrosoftToDo } from '../MicrosoftToDo.node';
@@ -415,12 +416,107 @@ describe('Microsoft ToDo GenericFunctions', () => {
 			expect(mockRequestWithAuthentication).not.toHaveBeenCalled();
 		});
 
-		it('wraps a transport failure as NodeApiError', async () => {
+		it('wraps a transport failure as NodeApiError carrying the passed itemIndex', async () => {
 			mockRequestWithAuthentication.mockRejectedValue(new Error('boom'));
 
-			await expect(
-				microsoftApiRequest.call(mockExecuteFunctions, 'GET', '/todo/lists'),
-			).rejects.toThrow(NodeApiError);
+			let caught: unknown;
+			try {
+				await microsoftApiRequest.call(
+					mockExecuteFunctions,
+					'GET',
+					'/todo/lists',
+					{},
+					{},
+					undefined,
+					{},
+					{ json: true },
+					2,
+				);
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(caught).toBeInstanceOf(NodeApiError);
+			expect((caught as NodeApiError).context.itemIndex).toBe(2);
+		});
+
+		it('resolves the user target at the passed itemIndex', async () => {
+			// The userTarget RLC accepts expressions, so execute call sites pass the loop
+			// index and the transport must read the target at exactly that index.
+			mockExecuteFunctions.getNodeParameter.mockImplementation((name, itemIndex, fallback) => {
+				if (name === 'authentication') return 'microsoftEntraServicePrincipalApi' as never;
+				if (name === 'userTarget')
+					return { value: itemIndex === 1 ? 'john@contoso.com' : 'jane@contoso.com' } as never;
+				return fallback as never;
+			});
+
+			await microsoftApiRequest.call(
+				mockExecuteFunctions,
+				'GET',
+				'/todo/lists',
+				{},
+				{},
+				undefined,
+				{},
+				{ json: true },
+				1,
+			);
+
+			expect(mockRequestWithAuthentication).toHaveBeenCalledWith(
+				'microsoftEntraServicePrincipalApi',
+				expect.objectContaining({ uri: `${baseUrl}/v1.0/users/john%40contoso.com/todo/lists` }),
+			);
+		});
+
+		it('forwards the itemIndex through microsoftApiRequestAllItems to the request', async () => {
+			mockExecuteFunctions.getNodeParameter.mockImplementation((name, itemIndex, fallback) => {
+				if (name === 'authentication') return 'microsoftEntraServicePrincipalApi' as never;
+				if (name === 'userTarget')
+					return { value: itemIndex === 1 ? 'john@contoso.com' : 'jane@contoso.com' } as never;
+				return fallback as never;
+			});
+			// single page: no @odata.nextLink
+			mockRequestWithAuthentication.mockResolvedValue({ value: [{ id: 'list-1' }] });
+
+			await microsoftApiRequestAllItems.call(
+				mockExecuteFunctions,
+				'value',
+				'GET',
+				'/todo/lists',
+				{},
+				{},
+				1,
+			);
+
+			expect(mockRequestWithAuthentication).toHaveBeenCalledWith(
+				'microsoftEntraServicePrincipalApi',
+				expect.objectContaining({ uri: `${baseUrl}/v1.0/users/john%40contoso.com/todo/lists` }),
+			);
+		});
+
+		it('stamps context.itemIndex on a bad-target resolve error', async () => {
+			setSpParams({ userTarget: { value: 'not a user' } });
+
+			let caught: unknown;
+			try {
+				await microsoftApiRequest.call(
+					mockExecuteFunctions,
+					'GET',
+					'/todo/lists',
+					{},
+					{},
+					undefined,
+					{},
+					{ json: true },
+					2,
+				);
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(caught).toBeInstanceOf(NodeOperationError);
+			expect((caught as NodeOperationError).context.itemIndex).toBe(2);
+			expect(mockRequestWithAuthentication).not.toHaveBeenCalled();
 		});
 	});
 
