@@ -90,14 +90,37 @@ export function isScoreShapedMetric(value: unknown): value is number {
 	return typeof value === 'number' && value >= 0 && value <= 1;
 }
 
-// A run set is "running" while any run is still queued or executing, else
-// "done". Shared by the collection card and the compare header so the two
-// surfaces can't disagree; callers that also have a not-yet-loaded state keep
-// their own `null` guard around this.
+// Index of the max value, ignoring nulls; ties resolve to the first (left-most)
+// entry, matching the version letter order users read. Returns null if every
+// value is null.
+export function indexOfMax(values: Array<number | null>): number | null {
+	let best: number | null = null;
+	let bestValue = -Infinity;
+	values.forEach((value, index) => {
+		if (value !== null && value > bestValue) {
+			bestValue = value;
+			best = index;
+		}
+	});
+	return best;
+}
+
+// Overall status of a run set: "running" while any run is still queued or
+// executing, "error" when every run failed or was cancelled (so an all-failed
+// collection doesn't read as a green "done"), otherwise "done". Shared by the
+// collection card and the compare header so the two surfaces can't disagree;
+// callers that also have a not-yet-loaded state keep their own `null` guard.
 export function deriveRunsStatus(
 	runs: Array<{ status: EvalCollectionRunStatus }>,
-): 'running' | 'done' {
-	return runs.some((run) => run.status === 'new' || run.status === 'running') ? 'running' : 'done';
+): 'running' | 'done' | 'error' {
+	if (runs.some((run) => run.status === 'new' || run.status === 'running')) return 'running';
+	if (
+		runs.length > 0 &&
+		runs.every((run) => run.status === 'error' || run.status === 'cancelled')
+	) {
+		return 'error';
+	}
+	return 'done';
 }
 
 // Reduce per-run aggregate metrics to the score-shaped ([0, 1]) metrics that
