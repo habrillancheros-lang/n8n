@@ -1,5 +1,7 @@
 import type {
+	BuiltTool,
 	CredentialProvider,
+	ModelConfig,
 	SerializableAgentState,
 	StreamChunk,
 	StreamResult,
@@ -35,10 +37,35 @@ interface FindSuspendedCheckpointOptions {
 	includeUnscoped?: boolean;
 }
 
-/** Derive a stable thread ID for the builder chat of a given agent. */
-function builderThreadId(agentId: string): string {
-	return `${AGENT_THREAD_PREFIX.BUILDER}${agentId}`;
+/** Options for a builder session that isn't the default agents-UI chat (e.g. an instance-AI sub-agent). */
+export interface BuilderSessionOptions {
+	/** Overrides the persistence thread id. Default: `builder:<agentId>`. */
+	threadId?: string;
+	/** Extra tools registered on the builder agent (e.g. instance-AI-injected). */
+	extraTools?: BuiltTool[];
+	/** Extra text appended to the builder prompt (e.g. instance-AI sub-agent rules). */
+	instructionsAddendum?: string;
+	/**
+	 * Tool names to omit for this session, e.g. interactive tools with no UI on
+	 * the host surface. Only filters the standard tool set — `extraTools` are
+	 * always registered regardless of this list.
+	 */
+	excludeTools?: string[];
+	/**
+	 * Overrides model resolution for this session — when set, the builder runs
+	 * on this model directly instead of `AgentsBuilderSettingsService.resolveModelConfig`.
+	 * Used by hosts (e.g. instance AI) that already resolved a model upstream.
+	 */
+	modelConfig?: ModelConfig;
 }
+
+/** Derive the builder chat thread ID; callers may override (e.g. instance-AI sessions). */
+export function resolveBuilderThreadId(agentId: string, override?: string): string {
+	return override ?? `${AGENT_THREAD_PREFIX.BUILDER}${agentId}`;
+}
+
+/** Derive a stable thread ID for the builder chat of a given agent. */
+const builderThreadId = resolveBuilderThreadId;
 
 @Service()
 export class AgentsBuilderService {
@@ -85,14 +112,21 @@ export class AgentsBuilderService {
 		message: string,
 		credentialProvider: CredentialProvider,
 		user: User,
+		session?: BuilderSessionOptions,
 	): AsyncGenerator<StreamChunk> {
-		const builder = await this.createBuilderAgent(agentId, projectId, credentialProvider, user);
+		const builder = await this.createBuilderAgent(
+			agentId,
+			projectId,
+			credentialProvider,
+			user,
+			session,
+		);
 
 		this.logger.debug('Starting builder agent stream', { agentId, projectId });
 
 		const resourceId = user.id;
 		const resultStream = await builder.stream(message, {
-			persistence: { threadId: builderThreadId(agentId), resourceId },
+			persistence: { threadId: resolveBuilderThreadId(agentId, session?.threadId), resourceId },
 		});
 
 		yield* this.streamFromAgent(resultStream);
@@ -116,6 +150,7 @@ export class AgentsBuilderService {
 		resumeData: unknown,
 		credentialProvider: CredentialProvider,
 		user: User,
+		session?: BuilderSessionOptions,
 	): AsyncGenerator<StreamChunk> {
 		const checkpointStatus = await this.n8nCheckpointStorage.getStatus(runId);
 		if (checkpointStatus.status === 'expired') {
@@ -125,7 +160,13 @@ export class AgentsBuilderService {
 			throw new UserError(`Builder checkpoint ${runId} not found`);
 		}
 
-		const builder = await this.createBuilderAgent(agentId, projectId, credentialProvider, user);
+		const builder = await this.createBuilderAgent(
+			agentId,
+			projectId,
+			credentialProvider,
+			user,
+			session,
+		);
 
 		this.logger.debug('Resuming builder agent', { agentId, runId, toolCallId });
 
@@ -155,6 +196,7 @@ export class AgentsBuilderService {
 		projectId: string,
 		credentialProvider: CredentialProvider,
 		user: User,
+		session?: BuilderSessionOptions,
 	): Promise<RuntimeAgent> {
 		const agent = await this.agentsService.findById(agentId, projectId);
 		if (!agent) {
@@ -170,11 +212,14 @@ export class AgentsBuilderService {
 			});
 		});
 
-		// Resolve the model the builder should run on. Throws
-		// `BuilderNotConfiguredError` when none of custom-credential / proxy /
-		// env-var fallback is available.
-		const { config: modelConfig, tracingProxyConfig } =
-			await this.builderSettings.resolveModelConfig(user);
+		// Resolve the model the builder should run on. When the session already
+		// carries a host-resolved model (e.g. instance AI's sub-agent), use it
+		// directly and skip the builder's own settings chain entirely — no
+		// `BuilderNotConfiguredError` is possible on this path, and there is no
+		// tracing-proxy config to forward since it isn't the builder's own proxy.
+		const { config: modelConfig, tracingProxyConfig } = session?.modelConfig
+			? { config: session.modelConfig, tracingProxyConfig: undefined }
+			: await this.builderSettings.resolveModelConfig(user);
 
 		const currentConfig = composeJsonConfig(agent) as unknown as AgentJsonConfig | null;
 		const currentToolsMap = agent.tools ?? {};
@@ -195,6 +240,9 @@ export class AgentsBuilderService {
 			modelRecommendationsSection,
 			enabledModules,
 		});
+		const finalInstructions = session?.instructionsAddendum
+			? `${instructions}\n\n${session.instructionsAddendum}`
+			: instructions;
 		const runtimeSkills = getBuilderRuntimeSkills();
 
 		const tools = this.agentsBuilderToolsService.getTools(
@@ -212,7 +260,7 @@ export class AgentsBuilderService {
 
 		const builder = new Agent('agent-builder')
 			.model(modelConfig)
-			.instructions(instructions)
+			.instructions(finalInstructions)
 			.skills(runtimeSkills)
 			.memory(builderMemory)
 			.checkpoint(this.n8nCheckpointStorage.getStorage(agentId))
@@ -222,13 +270,19 @@ export class AgentsBuilderService {
 			agentId,
 			projectId,
 			userId: user.id,
-			threadId: builderThreadId(agentId),
+			threadId: resolveBuilderThreadId(agentId, session?.threadId),
 			model: modelConfig,
 			tracingProxyConfig,
 		});
 		if (telemetry) builder.telemetry(telemetry);
 
+		const excludeTools = new Set(session?.excludeTools ?? []);
 		for (const tool of [...tools.json, ...tools.shared]) {
+			if (excludeTools.has(tool.name)) continue;
+			builder.tool(tool);
+		}
+
+		for (const tool of session?.extraTools ?? []) {
 			builder.tool(tool);
 		}
 
